@@ -1,0 +1,18 @@
+---
+description: 盯任意股票/期货/指数，10 秒轮询，异动推送到 webhook/Telegram/CLI
+globs: ["**/*.json"]
+alwaysApply: false
+---
+
+# 行情盯盘工具（market-watch）
+
+本仓库/目录里有一套现成的行情监控工具（`install.sh` + `mkt_watch.py` + `mkt_ticker.py`），纯 Python 标准库，不依赖任何 Agent 框架。
+
+当用户提到「盯盘」「盯一下这只票/这个品种」「跌破 X 提醒我」「异动告诉我」时：
+
+1. 先跑 `bash install.sh --check`（只体检，不改环境，并告知是否已安装）
+2. 未装再跑 `bash install.sh --notify <webhook|telegram|command|none> ...`
+3. `python3 mkt_watch.py --add <nf_ 期货 / sh|sz 个股 / s_ 指数> "<名称>"`
+4. `python3 mkt_watch.py --brief` 验证能拿到行情
+
+禁止：不经 `--check` 直接重装；把过期关键位留在 `config.json` 里；用模型自己写定时汇报。
