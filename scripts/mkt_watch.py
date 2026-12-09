@@ -29,7 +29,9 @@ _LEGACY = os.path.expanduser("~/.hermes/cache/mkt_watch.json")
 CFG = os.path.expanduser(os.environ.get("MKT_CONFIG") or (_LEGACY if os.path.exists(_LEGACY)
                                                         else os.path.join(HOME_DIR, "config.json")))
 STATE = os.path.expanduser(os.environ.get("MKT_STATE") or os.path.join(os.path.dirname(CFG), "state.json"))
-URL = "http://hq.sinajs.cn/list="
+URL = os.environ.get("MKT_URL", "http://hq.sinajs.cn/list=")
+CACHE_MAX_AGE = 300      # 缓存回退最多用 5 分钟前的快照
+OUTAGE_NOTICE_GAP = 1800 # 接口异常提示最短间隔 30 分钟
 
 # 异动阈值（可按标的分组覆盖）
 DEF = {
@@ -69,30 +71,68 @@ def save_state(st):
     json.dump(st, open(STATE, "w", encoding="utf-8"), ensure_ascii=False)
 
 
-def fetch(codes):
-    """批量抓行情，返回 {code: dict}"""
-    if not codes:
-        return {}
-    out = {}
+def _fetch_once(codes):
+    """单次抓取，返回 (quotes, err)。空响应/异常都归一成错误串，不抛 IndexError。"""
     try:
         raw = subprocess.run(
-            ["curl", "-s", "-m", "10", "-H", "Referer: https://finance.sina.com.cn", URL + ",".join(codes)],
+            ["curl", "-s", "-m", "10", "-H", "Referer: https://finance.sina.com.cn",
+             URL + ",".join(codes)],
             capture_output=True, timeout=20).stdout.decode("gbk", "ignore")
-    except Exception:
-        return {}
+    except Exception as e:
+        return {}, f"curl 异常({type(e).__name__})"
+    if not raw.strip():
+        return {}, "响应为空"
+    out = {}
     for line in raw.split(";"):
         if "hq_str_" not in line:
             continue
+        parts = line.split('"')
+        if len(parts) < 2:
+            continue
         try:
             code = line.split("hq_str_")[1].split("=")[0].strip()
-            body = line.split('"')[1]
+            body = parts[1]
             if not body:
                 continue
-            f = body.split(",")
-            out[code] = parse(code, f)
+            out[code] = parse(code, body.split(","))
         except Exception:
             continue
-    return out
+    if not out:
+        return {}, "响应里没有有效行情"
+    return out, None
+
+
+def fetch(codes, st=None, retries=3):
+    """带重试与缓存回退的抓取。
+
+    返回 (quotes, err, stale)——stale 为 True 表示用的是缓存快照。
+    接口连续失败时不再静默失明：调用方据 err 决定是否提示一次。
+    """
+    if not codes:
+        return {}, None, False
+    import time as _t
+    err = None
+    for i in range(retries):
+        out, err = _fetch_once(codes)
+        if out:
+            if st is not None:
+                st["lastq"] = {"ts": _t.time(), "q": out}
+            return out, None, False
+        if i < retries - 1:
+            _t.sleep(0.8)
+    # 全失败 → 回退缓存
+    if st is not None:
+        last = st.get("lastq") or {}
+        age = _t.time() - (last.get("ts") or 0)
+        if 0 <= age <= CACHE_MAX_AGE and last.get("q"):
+            cached = {k: dict(v) for k, v in last["q"].items()}
+            for v in cached.values():
+                v["stale_age"] = int(age)
+            missing = [c for c in codes if c not in cached]
+            if missing:
+                err = f"{err}；{len(missing)} 个标的无缓存"
+            return cached, None, True
+    return {}, err or "未知错误", False
 
 
 def parse(code, f):
@@ -173,10 +213,11 @@ def brief_line(s, d, hist):
         if prev_oi:
             extra += f" 持仓变动{d['oi']-prev_oi:+.0f}"
     name = s.get("name") or d["name"]
+    stale = f" ⚠️接口异常，用{d['stale_age']}秒前缓存" if d.get("stale_age") is not None else ""
     if d["kind"] == "index":
-        return f"[{name}] {d['last']:.2f} ({chg:+.2f}/{pct:+.2f}%)"
+        return f"[{name}] {d['last']:.2f} ({chg:+.2f}/{pct:+.2f}%){stale}"
     return (f"[{name}] {d['last']:.2f} ({chg:+.2f}/{pct:+.2f}%) "
-            f"高{d.get('high',0):.2f} 低{d.get('low',0):.2f}{extra}")
+            f"高{d.get('high',0):.2f} 低{d.get('low',0):.2f}{extra}{stale}")
 
 
 def run(mode):
@@ -186,8 +227,17 @@ def run(mode):
         print("还没配置标的。用法: python3 mkt_watch.py --add nf_MA2701 甲醇")
         return 0
     st = load_state()
-    quotes = fetch([s["code"] for s in syms])
+    quotes, ferr, _stale = fetch([s["code"] for s in syms], st=st)
     outs = []
+    if not quotes:
+        import time as _t
+        now_ts = _t.time()
+        if now_ts - st.get("outage_at", 0) >= OUTAGE_NOTICE_GAP:
+            st["outage_at"] = now_ts
+            outs.append(f"⚠️【接口异常】行情接口连续3次无返回（{ferr}），下个周期自动重试")
+        save_state(st)
+        print("\n".join(outs))
+        return 0
     for s in syms:
         code = s["code"]
         d = quotes.get(code)
